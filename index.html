@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>For my pukuli</title>
+<meta name="claude:search" content="An animated greeting with three sunflowers made of coloured dots on a black background. The flowers bloom and sway beside a short handwritten note. Tap to bloom again and see the next line, drag to look around. Also: flower animation, digital bouquet, WebGL sunflower card.">
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&display=swap">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #msg { position: fixed; inset: 0; display: grid; place-items: center; color: #ffd76a; font: 16px system-ui, sans-serif; }
+  #msg, #note { font-family: Caveat, 'Segoe Script', 'Bradley Hand', cursive; }
+  #msg { font-size: 26px; text-align: center; padding: 24px; }
+  #note { position: fixed; inset: 0; pointer-events: none; color: #ffe9b0; text-align: center; opacity: 0; transition: opacity 1.8s ease; }
+  #note.show { opacity: 1; }
+  #top, #bottom { position: absolute; left: 20px; right: 20px; }
+  #top { top: calc(env(safe-area-inset-top) + 4.5vh); }
+  #bottom { bottom: calc(env(safe-area-inset-bottom) + 4vh); }
+  #hello { font-size: clamp(22px, 3.4vh, 34px); line-height: 1; }
+  #name { margin: 0; font-size: clamp(42px, 7vh, 72px); line-height: 1.05; font-weight: 700; color: #ffc93c; }
+  #line { font-size: clamp(21px, 3vh, 30px); line-height: 1.15; transition: opacity .5s; text-wrap: balance; }
+  #hint { margin-top: 6px; font-size: 17px; color: #b99a52; }
+  @media (min-aspect-ratio: 5/4) { /* laptop or sideways phone: note sits beside the flowers */
+    #note { text-align: left; }
+    #top, #bottom { left: max(5vw, env(safe-area-inset-left)); right: auto; width: 25vw; }
+    #top { top: auto; bottom: 52%; }
+    #bottom { bottom: auto; top: 51%; }
+    #name { font-size: clamp(34px, 5.4vw, 84px); }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg">Growing something for you…</div>
+<div id="note">
+  <div id="top"><div id="hello"></div><h1 id="name"></h1></div>
+  <div id="bottom"><div id="line"></div><div id="hint">tap the flowers</div></div>
+</div>
+<script>
+// Sunflowers made of coloured dots. No libraries: just open this file.
+// Drag or move the mouse to look around, tap to bloom again, Space to pause.
+
+// ---------- settings you can change ----------
+const NAME = 'my pukuli';
+const LINES = [ // one at a time; each tap shows the next
+  'I grew these while you were sleeping.',
+  'They never need water, only your smile.',
+  'Sunflowers look for the sun. I look for you.',
+  'Have a beautiful day, my sunshine.',
+];
+const HEADS = [ // pos: where the flower is, face: where it looks, size: head size
+  { pos: [-0.58, 1.12, -0.15], face: [-0.30, 0.22, 0.93], size: 0.98 },
+  { pos: [0.72, 0.42, 0.05], face: [0.34, 0.06, 0.94], size: 1.02 },
+  { pos: [-0.42, -0.55, 0.45], face: [-0.16, -0.10, 0.98], size: 0.98 },
+];
+const ROOT = [0.08, -2.75, -0.35];  // where the stems meet
+const PHONE = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+const QUALITY = PHONE ? 0.5 : 1;    // share of the dots to draw; lower is faster
+const PETAL_DOTS = 3000;
+const BLOOM_SECONDS = 3.2;
+
+// ---------- small maths helpers ----------
+const TAU = Math.PI * 2, GOLDEN = Math.PI * (3 - Math.sqrt(5));
+let seedState = 4217;
+function rand() { // repeatable random numbers, so the flowers look the same every time
+  seedState = (seedState + 0x6D2B79F5) | 0;
+  let t = Math.imul(seedState ^ (seedState >>> 15), 1 | seedState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const between = (a, b) => a + rand() * (b - a);
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const ease = (a, b, x) => { x = clamp01((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+const sub = (a, b) => add(a, b, -1);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = v => { const l = Math.hypot(...v) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const LIGHT = unit([-0.45, 0.65, 0.75]);
+
+// ---------- geometry storage: position, colour, seed, phase, flutter ----------
+const dots = [], hairs = [];
+function push(list, p, c, seed, phase, flutter) {
+  list.push(p[0], p[1], p[2], c[0], c[1], c[2], seed, phase, flutter);
+}
+function shade(normal) {
+  const n = normal[2] < 0 ? [-normal[0], -normal[1], -normal[2]] : normal;
+  return 0.38 + 0.78 * Math.max(0, dot(n, LIGHT));
+}
+function hair(p, dir, len, base, tip, phase, flutter) {
+  const s = rand();
+  push(hairs, p, base, s, phase, flutter);
+  push(hairs, add(p, dir, len), tip, s, phase, flutter * 1.15);
+}
+// local axes for a flower that faces "axis"
+function axes(origin, axis) {
+  const z = unit(axis), x = unit(cross([0, 1, 0], z)), y = cross(z, x);
+  const dir = p => [0, 1, 2].map(i => x[i] * p[0] + y[i] * p[1] + z[i] * p[2]);
+  return { dir, at: p => add(origin, dir(p)) };
+}
+
+// Fills any surface f(u,v) with lit dots. colour(u, v, front) gives its colour.
+function scatter(f, count, colour, phase, flutterAt, toWorld = p => p) {
+  count *= QUALITY;
+  const e = 0.005;
+  for (let i = 0; i < count; i++) {
+    const u = Math.pow(rand(), 0.85), v = between(-1, 1);
+    const p = toWorld(f(u, v));
+    const du = sub(toWorld(f(u + e, v)), p), dv = sub(toWorld(f(u, v + e)), p);
+    const n = unit(cross(du, dv));
+    let k = shade(n) * between(0.84, 1.14);
+    if (rand() < 0.03) k *= 1.4;
+    push(dots, p, colour(u, v).map(x => Math.min(1, x * k)), rand(), phase, flutterAt(u));
+  }
+}
+
+// ---------- flower parts ----------
+const GOLD = { base: [0.80, 0.30, 0.02], mid: [1.0, 0.66, 0.03], tip: [1.0, 0.85, 0.16], vein: [0.86, 0.44, 0.02] };
+const GREEN = { dark: [0.07, 0.22, 0.05], mid: [0.18, 0.42, 0.10], light: [0.45, 0.66, 0.22] };
+
+function petal(fr, o) {
+  const width = u => o.w * Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(clamp01(u), 0.80))), 0.72);
+  const ca = Math.cos(o.angle), sa = Math.sin(o.angle);
+  const f = (u, v) => {
+    const lift = o.lift + o.curl * u * 0.5, w = width(u);
+    const out = o.start + o.len * u * Math.cos(lift);
+    const side = v * w + o.bend * u * u * o.len;
+    const z = o.z + o.len * u * Math.sin(lift) + w * (0.42 * v * v - 0.12)
+      + o.twist * v * w * u + 0.010 * o.len * Math.cos(v * 11) * ease(0, 0.3, u);
+    return [ca * out - sa * side, sa * out + ca * side, z];
+  };
+  const green = !!o.green;
+  const colour = (u, v) => {
+    if (green) return mix(GREEN.mid, GREEN.light, u * 0.7 + 0.15 * rand());
+    let c = u < 0.4 ? mix(GOLD.base, GOLD.mid, ease(0, 0.4, u)) : mix(GOLD.mid, GOLD.tip, ease(0.4, 1, u));
+    c = mix(c, GOLD.vein, 0.55 * Math.pow(0.5 - 0.5 * Math.cos(v * 11), 3) * (1 - 0.5 * u));
+    return c.map(x => x * o.dim * (0.55 + 0.45 * ease(0, 0.28, u)));
+  };
+  const flutter = u => (green ? 0.3 : 1) * u * u;
+  const phase = rand() * TAU;
+  scatter(f, o.dots, colour, phase, flutter, fr.at);
+  // fine glowing hairs along both edges
+  for (let i = 0; i < o.hairs; i++) {
+    const u = between(0.08, 0.99), v = rand() < 0.5 ? -1 : 1;
+    const p = fr.at(f(u, v));
+    const d = unit(add(unit(sub(fr.at(f(Math.min(1, u + 0.04), v * 1.35)), p)), [between(-.4, .4), between(-.4, .4), between(-.4, .4)]));
+    const base = green ? GREEN.light : [1, 0.72, 0.15], tip = green ? [0.7, 0.85, 0.45] : [1, 0.93, 0.6];
+    hair(p, d, o.len * between(0.03, 0.085), base, tip, phase, flutter(u));
+  }
+}
+
+function seedDisc(fr, r, size) {
+  const n = 1000, dome = q => 0.11 * size * (1 - q * q) - 0.035 * size * Math.exp(-q * q * 14);
+  for (let i = 0; i < n; i++) {
+    const q = Math.sqrt((i + 0.5) / n), th = i * GOLDEN, rr = q * r;
+    const centre = [Math.cos(th) * rr, Math.sin(th) * rr, dome(q)];
+    const bump = r * 0.031 * (0.75 + 0.5 * q);
+    const ring = ease(0.70, 0.95, q);            // outer ring is open, golden and fluffy
+    const tone = between(0.8, 1.2);
+    let c = mix([0.30, 0.24, 0.06], [0.20, 0.085, 0.025], ease(0.05, 0.38, q));
+    c = mix(c, [0.78, 0.36, 0.04], ring * 0.85);
+    for (let k = 0; k < 34 * QUALITY; k++) {
+      const a = rand() * TAU, h = rand(), s = Math.sqrt(1 - h * h);
+      const nrm = [Math.cos(a) * s, Math.sin(a) * s, h];
+      const p = [centre[0] + nrm[0] * bump, centre[1] + nrm[1] * bump, centre[2] + h * bump * 1.5];
+      const lit = shade(fr.dir(nrm)) * (0.35 + 0.95 * h) * tone * between(0.85, 1.15);
+      push(dots, fr.at(p), c.map(x => Math.min(1, x * lit)), rand(), 0, 0);
+    }
+    if (ring > 0.1 && rand() < ring) {
+      const d = fr.dir(unit([Math.cos(th) * 0.5 + between(-.3, .3), Math.sin(th) * 0.5 + between(-.3, .3), 1]));
+      hair(fr.at(add(centre, [0, 0, bump])), d, size * between(0.03, 0.075), [0.75, 0.33, 0.04], [1, 0.8, 0.25], rand() * TAU, 0.1);
+    }
+  }
+}
+
+function sunflower(h) {
+  const fr = axes(h.pos, h.face), S = h.size, disc = 0.40 * S;
+  // rings from back to front: how many petals, how far they lift, brightness
+  const rings = [
+    { n: 19, lift: -0.10, curl: -0.25, z: -0.10, dim: 0.74, len: 0.66 },
+    { n: 20, lift: 0.08, curl: -0.15, z: -0.05, dim: 0.90, len: 0.64 },
+    { n: 17, lift: 0.30, curl: -0.30, z: 0.00, dim: 1.02, len: 0.55 },
+  ];
+  rings.forEach((g, gi) => {
+    for (let i = 0; i < g.n; i++) {
+      petal(fr, {
+        angle: (i + gi * 0.37) / g.n * TAU + between(-0.07, 0.07), start: disc * 0.90, z: g.z * S,
+        len: g.len * S * between(0.88, 1.10), w: S * between(0.088, 0.112), lift: g.lift + between(-0.10, 0.10),
+        curl: g.curl + between(-0.25, 0.25), bend: between(-0.10, 0.10), twist: between(-0.5, 0.5),
+        dim: g.dim, dots: PETAL_DOTS, hairs: 60,
+      });
+    }
+  });
+  for (let i = 0; i < 24; i++) petal(fr, { // green leaves behind the head
+    angle: i / 24 * TAU + between(-.1, .1), start: disc * 0.75, z: -0.15 * S, len: S * between(0.34, 0.46), w: S * 0.07,
+    lift: between(-0.25, -0.05), curl: -0.3, bend: 0, twist: 0, dim: 1, dots: 800, hairs: 16, green: true,
+  });
+  scatter((u, v) => { // green cup joining head and stem
+    const a = v * Math.PI, q = Math.sin(u * Math.PI / 2);
+    return [Math.cos(a) * disc * q, Math.sin(a) * disc * q, (-0.16 - 0.14 * Math.cos(u * Math.PI / 2)) * S];
+  }, 4000, () => GREEN.mid, 0, () => 0, fr.at);
+  seedDisc(fr, disc, S);
+}
+
+const bezier = (a, b, c, t) => [0, 1, 2].map(i => (1 - t) * (1 - t) * a[i] + 2 * t * (1 - t) * b[i] + t * t * c[i]);
+function stem(a, b, c, r0, r1, count) {
+  count *= QUALITY;
+  for (let i = 0; i < count; i++) {
+    const t = rand(), th = rand() * TAU, p = bezier(a, b, c, t);
+    const along = unit(sub(bezier(a, b, c, t + 0.01), p));
+    const x = unit(cross(along, [0, 0, 1])), y = cross(along, x);
+    const n = add(x.map(k => k * Math.cos(th)), y, Math.sin(th)), r = r0 + (r1 - r0) * t;
+    const q = add(p, n, r), k = shade(n) * between(0.8, 1.15) * (Math.cos(th * 6) > 0.6 ? 0.75 : 1);
+    push(dots, q, mix(GREEN.mid, GREEN.light, 0.15).map(v => v * k), rand(), 0, 0);
+    if (i % 22 === 0) hair(q, n, between(0.015, 0.045), GREEN.light, [0.75, 0.88, 0.5], 0, 0);
+  }
+}
+
+function leaf(base, out, L) { // broad heart-shaped leaf on a short stalk
+  const along = unit(out), side = unit(cross(along, [0, 0, 1])), up = cross(side, along);
+  const begin = add(base, along, L * 0.28);
+  stem(base, add(base, along, L * 0.14), begin, 0.022, 0.014, 900);
+  const width = u => L * 0.42 * Math.pow(Math.max(0, Math.sin(Math.PI * Math.pow(clamp01(u), 0.58))), 0.85);
+  const f = (u, v) => {
+    const w = width(u), back = -0.16 * L * Math.abs(v) * (1 - ease(0, 0.35, u)); // lobes of the heart
+    let p = add(begin, along, u * L + back);
+    p = add(p, side, v * w);
+    p = add(p, up, 0.35 * w * Math.abs(v) + 0.03 * L * Math.sin(u * 14 + v * 4) * v * v);
+    p[1] -= 0.38 * L * u * u;                    // the tip hangs down
+    return p;
+  };
+  const colour = (u, v) => {
+    const a = Math.abs(v), vein = a < 0.045 || Math.abs(((u * 7 - a * 2.2) % 1 + 1) % 1 - 0.5) < 0.055;
+    return vein ? mix(GREEN.mid, GREEN.light, 0.75) : mix(GREEN.dark, GREEN.mid, 0.35 + 0.5 * rand());
+  };
+  const phase = rand() * TAU;
+  scatter(f, 9000, colour, phase, u => 0.8 * u * u);
+  for (let i = 0; i < 170; i++) {
+    const u = rand(), v = rand() < 0.5 ? -1 : 1, p = f(u, v);
+    hair(p, unit(add(unit(sub(f(u, v * 1.3), p)), [between(-.4, .4), between(-.4, .4), between(-.4, .4)])), L * between(0.02, 0.05), GREEN.light, [0.72, 0.85, 0.5], phase, 0.8 * u * u);
+  }
+}
+
+function build() {
+  for (const h of HEADS) {
+    const back = add(h.pos, unit(h.face), -0.26 * h.size);
+    const bendPoint = add(add(h.pos, unit(h.face), -0.75), [0, -0.75, 0]);
+    stem(back, bendPoint, ROOT, 0.062, 0.045, 11000);
+    sunflower(h);
+  }
+  leaf([0.22, -1.25, -0.25], [0.95, 0.42, 0.25], 0.95);
+  leaf([-0.02, -1.75, -0.20], [-0.95, 0.30, 0.30], 0.85);
+  leaf([0.14, -1.95, -0.20], [0.85, 0.05, 0.40], 0.72);
+  leaf([0.10, 0.10, -0.45], [0.25, 1.0, 0.05], 0.75);
+}
+
+// ---------- drawing with WebGL ----------
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+const msg = document.getElementById('msg');
+if (!gl) msg.textContent = 'This page needs WebGL. Please open it in Chrome or Edge.';
+else setTimeout(start, 60); // let the message appear before the heavy work
+
+function start() {
+  build();
+  msg.style.display = 'none';
+  const flowerVS = `
+    attribute vec3 pos, col; attribute vec3 extra; // seed, phase, flutter
+    uniform mat3 turn; uniform vec3 root; uniform vec2 scale; uniform float time, bloom, dotSize, alpha;
+    varying vec4 c;
+    void main() {
+      float seed = extra.x, phase = extra.y, flutter = extra.z;
+      vec3 p = pos, up = pos - root;
+      // bloom: rise and unwind from the root, lower parts first
+      float g = clamp(bloom * 1.9 - up.y * 0.14 - seed * 0.18, 0.0, 1.0);
+      g = 1.0 - pow(1.0 - g, 3.0);
+      float spin = (1.0 - g) * 2.4, cs = cos(spin), sn = sin(spin);
+      up = vec3(cs * up.x + sn * up.z, up.y, cs * up.z - sn * up.x) * vec3(g, mix(g, 1.0, 0.15) * step(0.001, g), g);
+      p = root + up;
+      // breeze: taller parts move more, petals flutter one by one
+      float tall = up.y * up.y * 0.0075;
+      p.x += tall * (sin(time * 0.7 + p.y * 0.35) + 0.4 * sin(time * 1.7 + p.y));
+      p.z += tall * 0.6 * cos(time * 0.55 + p.x);
+      p += flutter * 0.028 * vec3(sin(time * 1.5 + phase), cos(time * 1.2 + phase * 2.0), sin(time * 1.8 + phase));
+      p += 0.0028 * vec3(sin(time * 2.1 + seed * 80.0), cos(time * 2.6 + seed * 60.0), 0.0);
+      vec3 q = turn * p;
+      float w = 8.0 - q.z;
+      gl_Position = vec4(q.x * scale.x, (q.y + 0.28) * scale.y, -q.z * 0.12 * w, w);
+      gl_PointSize = dotSize * 8.0 / w;
+      c = vec4(col, alpha * g);
+    }`;
+  const pollenVS = `
+    attribute vec4 grain; uniform vec2 scale; uniform float time, dotSize; varying vec4 c;
+    void main() {
+      float y = mod(grain.y + time * (0.05 + grain.w * 0.08), 1.0);
+      vec2 p = vec2(grain.x * 2.4 + 0.12 * sin(time * 0.5 + grain.w * 40.0), y * 5.4 - 2.7);
+      gl_Position = vec4(p * scale / 8.0, 0.0, 1.0);
+      gl_PointSize = dotSize * (0.6 + grain.z);
+      c = vec4(1.0, 0.78, 0.3, sin(y * 3.1416) * (0.18 + 0.4 * abs(sin(time * 0.9 + grain.w * 50.0))));
+    }`;
+  const FS = 'precision mediump float; varying vec4 c; void main() { gl_FragColor = c; }';
+  function program(vs) {
+    const p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, FS]]) {
+      const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      gl.attachShader(p, s);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return { p, u: n => gl.getUniformLocation(p, n), a: n => gl.getAttribLocation(p, n) };
+  }
+  function buffer(data, stride) {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    return { b, n: data.length / stride };
+  }
+  const flower = program(flowerVS), pollen = program(pollenVS);
+  const fu = {}; for (const n of ['turn', 'root', 'scale', 'time', 'bloom', 'dotSize', 'alpha']) fu[n] = flower.u(n);
+  const pu = {}; for (const n of ['scale', 'time', 'dotSize']) pu[n] = pollen.u(n);
+  const fa = ['pos', 'col', 'extra'].map(flower.a), pa = pollen.a('grain');
+  const dotBuf = buffer(dots, 9), hairBuf = buffer(hairs, 9);
+  const grains = []; for (let i = 0; i < 110; i++) grains.push(between(-1, 1), rand(), rand(), rand());
+  const grainBuf = buffer(grains, 4);
+  dots.length = hairs.length = 0;
+
+  function bindFlower(buf) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf.b);
+    fa.forEach((loc, i) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 36, i * 12); });
+  }
+  function resize() {
+    const d = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, innerWidth * d); canvas.height = Math.max(1, innerHeight * d);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  addEventListener('resize', resize); resize();
+
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const look = { x: 0, y: 0, tx: 0, ty: 0 };
+  let time = 0, bloom = calm ? 1 : 0, paused = false, last = performance.now();
+  addEventListener('pointermove', e => { look.tx = e.clientX / innerWidth * 2 - 1; look.ty = e.clientY / innerHeight * 2 - 1; });
+  // a quick tap blooms again; a drag only looks around
+  let down = null, lineNo = 0;
+  const $ = id => document.getElementById(id);
+  addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
+  addEventListener('pointerup', e => {
+    const tap = down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 12 && performance.now() - down.t < 500;
+    down = null;
+    if (e.pointerType !== 'mouse') look.tx = look.ty = 0;   // face forward again
+    if (!tap) return;
+    bloom = calm ? 1 : 0; paused = false;
+    lineNo = (lineNo + 1) % LINES.length; $('line').style.opacity = 0;
+    setTimeout(() => { $('line').textContent = LINES[lineNo]; $('line').style.opacity = 1; }, 500);
+  });
+  addEventListener('pointercancel', () => { down = null; look.tx = look.ty = 0; });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());       // phones drop the picture when locked
+  canvas.addEventListener('webglcontextrestored', () => location.reload());
+  $('hello').textContent = new Date().getHours() < 12 ? 'Good morning,' : 'Hello,';
+  $('name').textContent = NAME; $('line').textContent = LINES[0];
+  setTimeout(() => $('note').classList.add('show'), calm ? 0 : 1800);
+  addEventListener('keydown', e => { if (e.code === 'Space') { paused = !paused; e.preventDefault(); } });
+
+  function draw(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!paused) { time += dt * (calm ? 0.3 : 1); bloom = Math.min(1, bloom + dt / BLOOM_SECONDS); }
+    look.x += (look.tx - look.x) * 0.05; look.y += (look.ty - look.y) * 0.05;
+    const a = Math.sin(time * 0.25) * 0.10 + look.x * 0.35, b = Math.sin(time * 0.19 + 1) * 0.03 + look.y * 0.16;
+    const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+    const aspect = canvas.width / canvas.height;
+    const tall = aspect < 1.25;                         // portrait: leave room for the note
+    const sy = Math.min(8 / (tall ? 3.75 : 2.72), 8 * aspect / 1.95);
+    const dotSize = Math.max(1.5, sy * canvas.height / 8 * 0.0082 / Math.sqrt(QUALITY));
+
+    gl.depthMask(true); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(flower.p); gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+    gl.uniformMatrix3fv(fu.turn, false, [ca, sa * sb, -sa * cb, 0, cb, sb, sa, -ca * sb, ca * cb]);
+    gl.uniform3fv(fu.root, ROOT); gl.uniform2f(fu.scale, sy / aspect, sy);
+    gl.uniform1f(fu.time, time); gl.uniform1f(fu.bloom, bloom); gl.uniform1f(fu.dotSize, dotSize); gl.uniform1f(fu.alpha, 1);
+    bindFlower(dotBuf); gl.drawArrays(gl.POINTS, 0, dotBuf.n);
+
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.uniform1f(fu.alpha, 0.6); bindFlower(hairBuf); gl.drawArrays(gl.LINES, 0, hairBuf.n);
+
+    gl.useProgram(pollen.p); gl.disable(gl.DEPTH_TEST); gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.uniform2f(pu.scale, sy / aspect, sy); gl.uniform1f(pu.time, time); gl.uniform1f(pu.dotSize, dotSize);
+    fa.forEach(loc => gl.disableVertexAttribArray(loc));
+    gl.bindBuffer(gl.ARRAY_BUFFER, grainBuf.b); gl.enableVertexAttribArray(pa);
+    gl.vertexAttribPointer(pa, 4, gl.FLOAT, false, 16, 0); gl.drawArrays(gl.POINTS, 0, grainBuf.n);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+}
+</script>
+</body>
+</html>
